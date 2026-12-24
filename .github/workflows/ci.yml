@@ -29,16 +29,8 @@ jobs:
           go-version-file: go.mod
           check-latest: true
           cache: true
-      # ⛔ The judge is OpenSSL's pkcs12 command. On Ubuntu it is REQUIRED: a
-      # lane where it is missing fails instead of skipping, because an oracle
-      # that quietly does not run reports a clean pass. Windows has none, so
-      # there the committed fixtures — themselves made by OpenSSL — are what
-      # is checked.
-      - name: OpenSSL is the judge on Ubuntu
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          openssl version
-          echo "PKCS12_REQUIRE_OPENSSL=1" >> "$GITHUB_ENV"
+      # These tests check the committed fixtures, which OpenSSL wrote; they do
+      # not run openssl. The live comparison is in the oracle job.
       - run: go vet ./...
       # No macOS lane: nothing here is specific to darwin. vet type-checks the
       # darwin build, test files included.
@@ -90,7 +82,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with: { go-version-file: go.mod, check-latest: true, cache: true }
+      # ⛔ OpenSSL's pkcs12 command is REQUIRED here: without it the test fails
+      # instead of skipping, because an oracle that quietly does not run
+      # reports a clean pass.
+      - run: openssl version
       - run: cd oracle && go test -count=1 -v ./...
+        env:
+          PKCS12_REQUIRE_OPENSSL: "1"
 
   govulncheck:
     runs-on: ubuntu-latest

@@ -110,7 +110,12 @@ invariant.
 - **OpenSSL is the judge.** `testdata/openssl/` holds 23 files written by
   OpenSSL 4.1 (`gen/openssl_fixtures.go`): AES/PBES2, `-legacy` 3DES and RC2,
   `-nomac`, several certificates, RSA, EC and Ed25519, PBMAC1; the manifest
-  records what OpenSSL itself says each holds. CI requires `openssl` on Ubuntu.
+  records each file's password, key and certificate digests. The package's
+  tests check `Decode` against that record and do not run `openssl`.
+  Separately, the `oracle` job runs `openssl pkcs12` on every file and compares
+  its leaf, CA set and private key with `Decode`'s; in that job a missing
+  `openssl` is a failure, not a skip. A file the runner's OpenSSL is too old to
+  read (PBMAC1 needs 3.4) is reported as not compared.
 - **Amplification.** `TestAmplification` sweeps 4 KiB to 4 MiB over many tiny
   bags, many certificates, many ContentInfos, deep indefinite nesting, long and
   nested OCTET STRING chains, unauthenticated ciphertext and 4 GiB length

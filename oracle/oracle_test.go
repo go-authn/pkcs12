@@ -14,9 +14,12 @@ import (
 	"bytes"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	ours "github.com/go-authn/pkcs12"
@@ -24,10 +27,12 @@ import (
 )
 
 type entry struct {
-	Name       string `json:"name"`
-	Password   string `json:"password"`
-	NoPassword bool   `json:"no_password"`
-	AllowNoMAC bool   `json:"allow_no_mac"`
+	Name       string   `json:"name"`
+	Password   string   `json:"password"`
+	NoPassword bool     `json:"no_password"`
+	AllowNoMAC bool     `json:"allow_no_mac"`
+	Flags      []string `json:"flags"` // what gen/ passed to openssl pkcs12 -export
+	Needs      string   `json:"needs"` // minimum OpenSSL, when not 3.0
 }
 
 func manifest(t testing.TB) []entry {
@@ -93,12 +98,135 @@ func TestAgainstSSLMate(t *testing.T) {
 	t.Logf("both read %d, only ours %d, only sslmate %d", both, onlyOurs, onlyTheirs)
 }
 
+// opensslPath finds the openssl command. Without one the caller is skipped,
+// unless PKCS12_REQUIRE_OPENSSL=1 (set in CI), which makes its absence a
+// failure: an oracle that quietly does not run reports a clean pass.
 func opensslPath(t testing.TB) string {
+	t.Helper()
 	p, err := exec.LookPath("openssl")
 	if err != nil {
+		if os.Getenv("PKCS12_REQUIRE_OPENSSL") == "1" {
+			t.Fatalf("PKCS12_REQUIRE_OPENSSL=1 and no openssl: %v", err)
+		}
 		t.Skip("no openssl")
 	}
 	return p
+}
+
+// opensslRead runs `openssl pkcs12` on one fixture and returns the DER of
+// every PEM block it prints, all of which must be of type want. The password
+// goes through the environment, never the command line.
+func opensslRead(bin, path string, e entry, want string, extra ...string) ([][]byte, error) {
+	args := []string{"pkcs12", "-in", path, "-passin", "env:P12PW", "-noenc"}
+	if slices.Contains(e.Flags, "-legacy") || slices.Contains(e.Flags, "legacy") {
+		args = append(args, "-legacy")
+	}
+	if e.AllowNoMAC {
+		args = append(args, "-nomacver")
+	}
+	cmd := exec.Command(bin, append(args, extra...)...)
+	cmd.Env = append(os.Environ(), "P12PW="+e.Password)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("%w: %s", err, bytes.TrimSpace(errb.Bytes()))
+	}
+	var ders [][]byte
+	for rest := out.Bytes(); ; {
+		var p *pem.Block
+		if p, rest = pem.Decode(rest); p == nil {
+			return ders, nil
+		}
+		if p.Type != want {
+			return nil, fmt.Errorf("openssl printed a %q block, want %q", p.Type, want)
+		}
+		ders = append(ders, p.Bytes)
+	}
+}
+
+// olderThan reports whether the "OpenSSL X.Y.Z ..." line names a release
+// before need, written "X.Y".
+func olderThan(version, need string) bool {
+	var major, minor, needMajor, needMinor int
+	if _, err := fmt.Sscanf(version, "OpenSSL %d.%d", &major, &minor); err != nil {
+		return false
+	}
+	if _, err := fmt.Sscanf(need, "%d.%d", &needMajor, &needMinor); err != nil {
+		return false
+	}
+	return major < needMajor || major == needMajor && minor < needMinor
+}
+
+// TestAgainstOpenSSL: on every fixture, `openssl pkcs12` run now gives the
+// same leaf, the same CA set and the same private key as ours. A file OpenSSL
+// refuses is never counted as agreement: it is skipped, by name, when the
+// manifest says it needs a newer OpenSSL than this one, and fails otherwise.
+func TestAgainstOpenSSL(t *testing.T) {
+	bin := opensslPath(t)
+	v, err := exec.Command(bin, "version").Output()
+	if err != nil {
+		t.Fatalf("openssl version: %v", err)
+	}
+	version := string(bytes.TrimSpace(v))
+	entries := manifest(t)
+	var agree, refused int
+	for _, e := range entries {
+		t.Run(e.Name, func(t *testing.T) {
+			b, err := ours.Decode(file(t, e.Name), e.Password, &ours.Options{AllowNoMAC: e.AllowNoMAC, NoPassword: e.NoPassword})
+			if err != nil {
+				t.Fatalf("we refuse: %v", err)
+			}
+			path := filepath.Join("..", "testdata", "openssl", e.Name+".p12")
+			read := func(want string, extra ...string) [][]byte {
+				ders, err := opensslRead(bin, path, e, want, extra...)
+				if err != nil {
+					refused++
+					if e.Needs != "" && olderThan(version, e.Needs) {
+						t.Skipf("NOT COMPARED: %s refuses this file, which needs OpenSSL %s: %v", version, e.Needs, err)
+					}
+					t.Fatalf("%s refuses a file we read: %v", version, err)
+				}
+				return ders
+			}
+			keys := read("PRIVATE KEY", "-nocerts")
+			leaves := read("CERTIFICATE", "-clcerts", "-nokeys")
+			cas := read("CERTIFICATE", "-cacerts", "-nokeys")
+
+			if len(leaves) != 1 || !bytes.Equal(b.Certificate.Raw, leaves[0]) {
+				t.Errorf("leaf differs (openssl printed %d)", len(leaves))
+			}
+			var mine [][]byte
+			for _, c := range b.CACerts {
+				mine = append(mine, c.Raw)
+			}
+			slices.SortFunc(mine, bytes.Compare)
+			slices.SortFunc(cas, bytes.Compare)
+			if !slices.EqualFunc(mine, cas, bytes.Equal) {
+				t.Errorf("CA set differs: %d certificates, openssl %d", len(mine), len(cas))
+			}
+			if len(keys) != 1 {
+				t.Fatalf("openssl printed %d private keys", len(keys))
+			}
+			// Both sides are re-marshalled by crypto/x509, so that the
+			// comparison is of the key and not of two PKCS#8 writers.
+			theirKey, err := x509.ParsePKCS8PrivateKey(keys[0])
+			if err != nil {
+				t.Fatalf("openssl's key: %v", err)
+			}
+			a, aerr := x509.MarshalPKCS8PrivateKey(b.PrivateKey)
+			c, cerr := x509.MarshalPKCS8PrivateKey(theirKey)
+			if aerr != nil || cerr != nil {
+				t.Fatalf("marshal: ours %v, openssl's %v", aerr, cerr)
+			}
+			if !bytes.Equal(a, c) {
+				t.Error("private key differs")
+			}
+			if !t.Failed() {
+				agree++
+			}
+		})
+	}
+	t.Logf("%s: agree on %d of %d fixtures, openssl refused %d", version, agree, len(entries), refused)
 }
 
 var benchFiles = []string{"rsa-default", "rsa-aes128", "rsa-legacy", "rsa-iter-100000", "ec-default"}

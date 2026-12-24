@@ -159,8 +159,11 @@ func olderThan(version, need string) bool {
 
 // TestAgainstOpenSSL: on every fixture, `openssl pkcs12` run now gives the
 // same leaf, the same CA set and the same private key as ours. A file OpenSSL
-// refuses is never counted as agreement: it is skipped, by name, when the
-// manifest says it needs a newer OpenSSL than this one, and fails otherwise.
+// refuses is never counted as agreement: it fails, except that with
+// PKCS12_REQUIRE_OPENSSL unset a fixture the manifest says needs a newer
+// OpenSSL than this one (PBMAC1, 3.4) is skipped, by name. The run also fails
+// if no fixture carried a CA certificate, since the CA comparison would then
+// have compared nothing.
 func TestAgainstOpenSSL(t *testing.T) {
 	bin := opensslPath(t)
 	v, err := exec.Command(bin, "version").Output()
@@ -169,9 +172,10 @@ func TestAgainstOpenSSL(t *testing.T) {
 	}
 	version := string(bytes.TrimSpace(v))
 	entries := manifest(t)
-	var agree, refused int
+	var agree, refused, ran, withCA int
 	for _, e := range entries {
 		t.Run(e.Name, func(t *testing.T) {
+			ran++
 			b, err := ours.Decode(file(t, e.Name), e.Password, &ours.Options{AllowNoMAC: e.AllowNoMAC, NoPassword: e.NoPassword})
 			if err != nil {
 				t.Fatalf("we refuse: %v", err)
@@ -181,7 +185,8 @@ func TestAgainstOpenSSL(t *testing.T) {
 				ders, err := opensslRead(bin, path, e, want, extra...)
 				if err != nil {
 					refused++
-					if e.Needs != "" && olderThan(version, e.Needs) {
+					required := os.Getenv("PKCS12_REQUIRE_OPENSSL") == "1"
+					if !required && e.Needs != "" && olderThan(version, e.Needs) {
 						t.Skipf("NOT COMPARED: %s refuses this file, which needs OpenSSL %s: %v", version, e.Needs, err)
 					}
 					t.Fatalf("%s refuses a file we read: %v", version, err)
@@ -199,6 +204,14 @@ func TestAgainstOpenSSL(t *testing.T) {
 			for _, c := range b.CACerts {
 				mine = append(mine, c.Raw)
 			}
+			if len(cas) > 0 {
+				withCA++
+			}
+			// Compared as a set: openssl-pkcs12(1), NOTES, promises file order
+			// only when none of -clcerts, -cacerts or -nocerts is given, and
+			// says nothing of the order under -cacerts.
+			// https://docs.openssl.org/master/man1/openssl-pkcs12/
+			// TestAgainstSSLMate checks order.
 			slices.SortFunc(mine, bytes.Compare)
 			slices.SortFunc(cas, bytes.Compare)
 			if !slices.EqualFunc(mine, cas, bytes.Equal) {
@@ -225,6 +238,10 @@ func TestAgainstOpenSSL(t *testing.T) {
 				agree++
 			}
 		})
+	}
+	// Not when -run selected only some fixtures.
+	if ran == len(entries) && withCA == 0 {
+		t.Fatal("no fixture carried a CA certificate: the CA comparison was vacuous")
 	}
 	t.Logf("%s: agree on %d of %d fixtures, openssl refused %d", version, agree, len(entries), refused)
 }

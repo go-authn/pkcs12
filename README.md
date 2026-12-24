@@ -114,8 +114,9 @@ invariant.
   tests check `Decode` against that record and do not run `openssl`.
   Separately, the `oracle` job runs `openssl pkcs12` on every file and compares
   its leaf, CA set and private key with `Decode`'s; in that job a missing
-  `openssl` is a failure, not a skip. A file the runner's OpenSSL is too old to
-  read (PBMAC1 needs 3.4) is reported as not compared.
+  `openssl`, or a file it refuses (PBMAC1 needs OpenSSL 3.4), is a failure, not
+  a skip. Only a local run without `PKCS12_REQUIRE_OPENSSL=1` skips such a file,
+  and says so.
 - **Amplification.** `TestAmplification` sweeps 4 KiB to 4 MiB over many tiny
   bags, many certificates, many ContentInfos, deep indefinite nesting, long and
   nested OCTET STRING chains, unauthenticated ciphertext and 4 GiB length
